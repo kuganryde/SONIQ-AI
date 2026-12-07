@@ -3,8 +3,9 @@ import json
 import logging
 import os
 import shutil
+import tempfile
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -21,6 +22,7 @@ from app.core.audio_io import AudioIO
 from app.core.db import init_db
 from app.core.dsp_engine import DSPOps
 from app.core.export_engine import ExportEngine
+from app.core.gdrive_storage import GDriveStorageService, is_gdrive_uri
 from app.core.mastering_engine import MASTERING_PROFILES, MasteringEngine
 from app.core.project_service import ProjectService
 from app.core.streaming import send_file_range
@@ -313,9 +315,67 @@ async def health_check():
     }
 
 
+@app.get("/api/v1/storage/status")
+async def get_storage_status():
+    """Returns Google Drive cloud storage status and file counts per category."""
+    enabled = GDriveStorageService.is_enabled()
+    gdrive_files = GDriveStorageService.list_files("all") if enabled else []
+    by_cat: Dict[str, int] = {}
+    total_bytes = 0
+    for f in gdrive_files:
+        cat = f.get("category", "other")
+        by_cat[cat] = by_cat.get(cat, 0) + 1
+        total_bytes += int(f.get("size_bytes") or 0)
+    return {
+        "storage_backend": "google_drive" if enabled else "local",
+        "gdrive_enabled": enabled,
+        "gdrive_root_folder_id": os.getenv("GDRIVE_ROOT_FOLDER_ID", "") if enabled else None,
+        "gdrive_total_files": len(gdrive_files),
+        "gdrive_total_size_mb": round(total_bytes / (1024 * 1024), 2),
+        "gdrive_files_by_category": by_cat,
+        "vps_uploads_stored": False if enabled else True,
+    }
+
+
+@contextmanager
+def _resolve_audio_path(file_path: str):
+    """Resolves a local path or gdrive:// URI into a readable local Path, cleaning up temp copies automatically."""
+    if is_gdrive_uri(file_path):
+        try:
+            with GDriveStorageService.local_working_copy(file_path) as tmp_p:
+                yield tmp_p
+            return
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail=f"File not found in Google Drive: {file_path}")
+
+    p = Path(file_path)
+    if not p.is_absolute():
+        candidate = settings.STORAGE_DIR / p
+        if candidate.exists():
+            yield candidate
+            return
+    if p.exists():
+        yield p
+        return
+
+    for sub in [settings.UPLOAD_DIR, settings.PROCESSED_DIR, settings.EXPORTS_DIR, settings.STEMS_DIR]:
+        candidate = sub / p.name
+        if candidate.exists():
+            yield candidate
+            return
+
+    # Fallback: check Google Drive registry by filename
+    try:
+        with GDriveStorageService.local_working_copy(p.name) as tmp_p:
+            yield tmp_p
+        return
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail=f"File not found: {file_path}")
+
+
 @app.post("/api/v1/audio/upload")
 async def upload_audio(file: UploadFile = File(...)):
-    """Non-destructive upload of audio files."""
+    """Non-destructive upload of audio files directly to Google Drive (not stored on VPS)."""
     ext = file.filename.split(".")[-1].lower() if file.filename else ""
     if ext not in settings.SUPPORTED_IMPORT_FORMATS:
         raise HTTPException(
@@ -324,8 +384,35 @@ async def upload_audio(file: UploadFile = File(...)):
         )
 
     file_id = f"{uuid.uuid4().hex[:8]}_{file.filename}"
+
+    if GDriveStorageService.is_enabled():
+        with tempfile.TemporaryDirectory(prefix="soniq_upload_") as tmpdir:
+            tmp_path = Path(tmpdir) / file_id
+            with open(tmp_path, "wb") as f:
+                shutil.copyfileobj(file.file, f)
+
+            meta = AudioIO.probe_audio(tmp_path)
+            audio, sr = AudioIO.load_audio(tmp_path)
+            waveform = AudioAnalyzer.generate_waveform_peaks(audio, num_points=200)
+
+            uploaded = GDriveStorageService.upload_file(
+                tmp_path,
+                category="uploads",
+                filename=file_id,
+                delete_local=True,
+            )
+
+        return {
+            "file_id": file_id,
+            "gdrive_file_id": uploaded["file_id"],
+            "file_path": uploaded["uri"],
+            "storage_backend": "google_drive",
+            "download_url": f"/api/v1/audio/download/{file_id}",
+            "metadata": meta.to_dict(),
+            "waveform_preview": waveform,
+        }
+
     dest_path = settings.UPLOAD_DIR / file_id
-    
     with open(dest_path, "wb") as f:
         shutil.copyfileobj(file.file, f)
 
@@ -337,6 +424,7 @@ async def upload_audio(file: UploadFile = File(...)):
     return {
         "file_id": file_id,
         "file_path": str(dest_path),
+        "storage_backend": "local",
         "download_url": f"/api/v1/audio/download/{file_id}",
         "metadata": meta.to_dict(),
         "waveform_preview": waveform
@@ -345,8 +433,19 @@ async def upload_audio(file: UploadFile = File(...)):
 
 @app.get("/api/v1/audio/download/{filename}")
 @app.head("/api/v1/audio/download/{filename}")
-async def download_audio(filename: str):
-    """Direct non-destructive download of uploaded, processed, or exported audio files."""
+async def download_audio(filename: str, request: Request):
+    """Direct non-destructive download/stream of uploaded, processed, or exported audio files."""
+    if GDriveStorageService.is_enabled():
+        rec = GDriveStorageService.lookup_by_filename(filename)
+        if rec:
+            return await GDriveStorageService.stream_response(
+                rec["file_id"],
+                request=request,
+                filename=filename,
+                media_type=rec.get("mime_type") or "application/octet-stream",
+                as_attachment=False,
+            )
+
     for folder in [settings.BRAND_DIR, settings.EXPORTS_DIR, settings.PROCESSED_DIR, settings.STEMS_DIR, settings.UPLOAD_DIR, settings.SYNTHS_DIR]:
         target = folder / filename
         if target.exists():
@@ -378,19 +477,41 @@ def _is_protected_audio_file(filename: str) -> bool:
 
 @app.get("/api/v1/audio/files")
 async def list_soniq_audio_files(category: str = "all"):
-    """Lists SONIQ AI audio files across storage categories with size and delete metadata."""
+    """Lists SONIQ AI audio files across Google Drive and local storage categories."""
     dirs = _soniq_audio_dirs()
     selected = dirs if category == "all" else {category: dirs[category]} if category in dirs else {}
     if not selected:
         raise HTTPException(status_code=400, detail=f"Invalid category '{category}'")
 
     files: List[Dict[str, Any]] = []
+    seen: set = set()
     total_bytes = 0
+
+    if GDriveStorageService.is_enabled():
+        for rec in GDriveStorageService.list_files("all"):
+            cat_name = rec.get("category", "")
+            if cat_name not in selected:
+                continue
+            sz = int(rec.get("size_bytes") or 0)
+            total_bytes += sz
+            seen.add((cat_name, rec["filename"]))
+            files.append({
+                "filename": rec["filename"],
+                "category": cat_name,
+                "gdrive_file_id": rec["file_id"],
+                "storage_backend": "google_drive",
+                "size_bytes": sz,
+                "size_mb": round(sz / (1024 * 1024), 2),
+                "modified_at": rec.get("created_at", ""),
+                "download_url": f"/api/v1/audio/download/{rec['filename']}",
+                "protected": _is_protected_audio_file(rec["filename"]),
+            })
+
     for cat_name, folder in selected.items():
         if not folder.exists():
             continue
         for item in folder.iterdir():
-            if not item.is_file() or item.name == ".gitkeep":
+            if not item.is_file() or item.name == ".gitkeep" or (cat_name, item.name) in seen:
                 continue
             try:
                 st = item.stat()
@@ -398,6 +519,7 @@ async def list_soniq_audio_files(category: str = "all"):
                 files.append({
                     "filename": item.name,
                     "category": cat_name,
+                    "storage_backend": "local",
                     "size_bytes": st.st_size,
                     "size_mb": round(st.st_size / (1024 * 1024), 2),
                     "modified_at": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
@@ -413,25 +535,39 @@ async def list_soniq_audio_files(category: str = "all"):
         "total_count": len(files),
         "total_size_mb": round(total_bytes / (1024 * 1024), 2),
         "categories": list(dirs.keys()),
+        "storage_backend": "google_drive" if GDriveStorageService.is_enabled() else "local",
     }
 
 
 @app.delete("/api/v1/audio/files/{category}/{filename}")
 async def delete_soniq_audio_file(category: str, filename: str):
-    """Deletes a single SONIQ AI audio file from the specified category directory."""
+    """Deletes a single SONIQ AI audio file from Google Drive and/or local category directory."""
     dirs = _soniq_audio_dirs()
     if category not in dirs:
         raise HTTPException(status_code=400, detail=f"Invalid category '{category}'")
     if _is_protected_audio_file(filename):
         raise HTTPException(status_code=403, detail="Protected system or demo audio file cannot be deleted.")
 
+    deleted_any = False
+    size_bytes = 0
+
+    if GDriveStorageService.is_enabled():
+        rec = GDriveStorageService.lookup_by_filename(filename, category=category)
+        if rec:
+            size_bytes += int(rec.get("size_bytes") or 0)
+            GDriveStorageService.delete_file(rec["file_id"])
+            deleted_any = True
+
     folder = dirs[category].resolve()
     target = (folder / filename).resolve()
-    if folder not in target.parents or not target.exists() or not target.is_file():
+    if folder in target.parents and target.exists() and target.is_file():
+        size_bytes += target.stat().st_size
+        target.unlink()
+        deleted_any = True
+
+    if not deleted_any:
         raise HTTPException(status_code=404, detail="Audio file not found")
 
-    size_bytes = target.stat().st_size
-    target.unlink()
     logger.info(f"Deleted SONIQ audio file: {category}/{filename} ({size_bytes} bytes)")
     return {
         "deleted": True,
@@ -443,7 +579,7 @@ async def delete_soniq_audio_file(category: str, filename: str):
 
 @app.delete("/api/v1/audio/files")
 async def cleanup_soniq_audio_files(category: str = "all", preserve_uploads: bool = False):
-    """Bulk cleans up SONIQ AI audio files while always preserving protected demo/system assets."""
+    """Bulk cleans up SONIQ AI audio files from Google Drive and local storage while preserving protected assets."""
     dirs = _soniq_audio_dirs()
     if category == "all":
         selected = {k: v for k, v in dirs.items() if not (preserve_uploads and k == "uploads")}
@@ -456,6 +592,18 @@ async def cleanup_soniq_audio_files(category: str = "all", preserve_uploads: boo
 
     deleted_count = 0
     freed_bytes = 0
+
+    if GDriveStorageService.is_enabled():
+        for rec in GDriveStorageService.list_files("all"):
+            if rec.get("category") not in selected or _is_protected_audio_file(rec["filename"]):
+                continue
+            try:
+                freed_bytes += int(rec.get("size_bytes") or 0)
+                GDriveStorageService.delete_file(rec["file_id"])
+                deleted_count += 1
+            except Exception as e:
+                logger.warning(f"Error deleting GDrive file {rec['filename']}: {e}")
+
     for cat_name, folder in selected.items():
         if not folder.exists():
             continue
@@ -1449,15 +1597,12 @@ async def upload_media_asset(
     project_id: Optional[str] = Form(None)
 ):
     """
-    Non-destructively imports a media asset (Video, Audio, Image).
-    Performs deep FFprobe inspection, generates 540p proxy, thumbnails, filmstrip,
-    and extracts lossless audio for immediate SONIQ DAW processing.
+    Non-destructively imports a media asset (Video, Audio, Image) to Google Drive.
+    Uses a short-lived temp directory for FFprobe, proxy, thumbnail, filmstrip, and audio extraction,
+    then uploads everything to Google Drive and deletes all temporary VPS files.
     """
-    temp_dir = Path(settings.STORAGE_DIR) / "temp_imports"
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    temp_dest = temp_dir / f"temp_{uuid.uuid4().hex[:8]}_{file.filename}"
-
-    try:
+    with tempfile.TemporaryDirectory(prefix="vybe_upload_") as tmpdir:
+        temp_dest = Path(tmpdir) / f"temp_{uuid.uuid4().hex[:8]}_{file.filename}"
         with open(temp_dest, "wb") as f:
             shutil.copyfileobj(file.file, f)
 
@@ -1467,9 +1612,6 @@ async def upload_media_asset(
             project_id=project_id
         )
         return asset
-    finally:
-        if temp_dest.exists():
-            temp_dest.unlink()
 
 
 @app.get("/api/v1/media/assets")
@@ -1502,73 +1644,95 @@ async def delete_media_asset(asset_id: str):
 
 @app.get("/api/v1/media/stream/{asset_id}")
 async def stream_media_asset(asset_id: str, request: Request):
-    """RFC 7233 byte-range streaming for seamless video timeline scrubbing."""
+    """RFC 7233 byte-range streaming for seamless video timeline scrubbing (supports Google Drive)."""
     asset = ProjectService.get_asset(asset_id)
     if not asset or not asset.get("file_path"):
         raise HTTPException(status_code=404, detail="Media asset not found")
-    
-    file_path = Path(asset["file_path"])
+
+    raw_path = asset["file_path"]
+    ext = Path(asset.get("file_name", raw_path)).suffix.lower().replace(".", "")
+    content_type = "video/mp4" if ext in ["mp4", "m4v"] else "application/octet-stream"
+
+    if is_gdrive_uri(raw_path):
+        return await GDriveStorageService.stream_response(
+            raw_path, request=request, filename=asset.get("file_name"), media_type=content_type
+        )
+
+    file_path = Path(raw_path)
     if not file_path.exists():
         raise HTTPException(status_code=404, detail="Asset file missing on storage")
-    
-    ext = file_path.suffix.lower().replace(".", "")
-    content_type = "video/mp4" if ext in ["mp4", "m4v"] else "application/octet-stream"
     return await send_file_range(file_path, request, content_type=content_type)
 
 
 @app.get("/api/v1/media/proxy-stream/{asset_id}")
 async def stream_media_proxy(asset_id: str, request: Request):
-    """Streams fast lightweight 540p proxy for low-latency editing preview."""
+    """Streams fast lightweight 540p proxy for low-latency editing preview (supports Google Drive)."""
     asset = ProjectService.get_asset(asset_id)
     if not asset:
         raise HTTPException(status_code=404, detail="Media asset not found")
-    
+
     proxy_path = asset.get("proxy_path")
+    if proxy_path and is_gdrive_uri(proxy_path):
+        return await GDriveStorageService.stream_response(proxy_path, request=request, media_type="video/mp4")
+
     if not proxy_path or not Path(proxy_path).exists():
-        # Fallback to source stream if proxy absent
         return await stream_media_asset(asset_id, request)
 
     return await send_file_range(Path(proxy_path), request, content_type="video/mp4")
 
 
 @app.get("/api/v1/media/thumbnail/{asset_id}")
-async def get_media_thumbnail(asset_id: str):
-    """Returns poster thumbnail image."""
+async def get_media_thumbnail(asset_id: str, request: Request):
+    """Returns poster thumbnail image (supports Google Drive)."""
     asset = ProjectService.get_asset(asset_id)
     if not asset or not asset.get("thumbnail_path"):
         raise HTTPException(status_code=404, detail="Thumbnail not available")
-    
-    p = Path(asset["thumbnail_path"])
+
+    raw_thumb = asset["thumbnail_path"]
+    if is_gdrive_uri(raw_thumb):
+        return await GDriveStorageService.stream_response(raw_thumb, request=request, media_type="image/jpeg")
+
+    p = Path(raw_thumb)
     if not p.exists():
         raise HTTPException(status_code=404, detail="Thumbnail file not found")
     return FileResponse(p, media_type="image/jpeg")
 
 
 @app.get("/api/v1/media/filmstrip/{asset_id}/{index}")
-async def get_filmstrip_frame(asset_id: str, index: int):
-    """Returns a specific filmstrip frame for timeline scrub strips."""
+async def get_filmstrip_frame(asset_id: str, index: int, request: Request):
+    """Returns a specific filmstrip frame for timeline scrub strips (supports Google Drive)."""
     asset = ProjectService.get_asset(asset_id)
     if not asset:
         raise HTTPException(status_code=404, detail="Asset not found")
-    
+
     strips = asset.get("filmstrip_paths", [])
     if index < 0 or index >= len(strips):
         raise HTTPException(status_code=404, detail="Filmstrip frame index out of range")
-    
-    p = Path(strips[index])
+
+    raw_strip = strips[index]
+    if is_gdrive_uri(raw_strip):
+        return await GDriveStorageService.stream_response(raw_strip, request=request, media_type="image/jpeg")
+
+    p = Path(raw_strip)
     if not p.exists():
         raise HTTPException(status_code=404, detail="Filmstrip frame file missing")
     return FileResponse(p, media_type="image/jpeg")
 
 
 @app.get("/api/v1/media/download/{asset_id}")
-async def download_media_asset(asset_id: str):
-    """Downloads bit-exact media file."""
+async def download_media_asset(asset_id: str, request: Request):
+    """Downloads bit-exact media file (supports Google Drive)."""
     asset = ProjectService.get_asset(asset_id)
     if not asset or not asset.get("file_path"):
         raise HTTPException(status_code=404, detail="Media asset not found")
-    
-    p = Path(asset["file_path"])
+
+    raw_path = asset["file_path"]
+    if is_gdrive_uri(raw_path):
+        return await GDriveStorageService.stream_response(
+            raw_path, request=request, filename=asset["file_name"], as_attachment=True
+        )
+
+    p = Path(raw_path)
     return FileResponse(p, filename=asset["file_name"])
 
 
