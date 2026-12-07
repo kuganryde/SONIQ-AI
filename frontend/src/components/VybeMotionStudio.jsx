@@ -10,8 +10,10 @@ import {
   Film,
   Zap,
   Cpu,
-  Eye
+  Eye,
+  Move
 } from 'lucide-react';
+import { AE_MOTION_PRESETS, AE_TRANSITIONS } from '../utils/aeMotionEngine';
 
 export default function VybeMotionStudio({
   activeColorGrade = 'kodak_2383',
@@ -24,10 +26,12 @@ export default function VybeMotionStudio({
   onChangeTransitionDuration,
   pipMode = 'single',
   onSelectPipMode,
-  onAddTitleOverlay
+  onAddTitleOverlay,
+  selectedClip = null,
+  onUpdateClipMotion
 }) {
   const [customTitle, setCustomTitle] = useState('RYDETECH VYBE AI');
-  const [activeTab, setActiveTab] = useState('luts'); // 'luts', 'vfx', 'transitions', 'titles'
+  const [activeTab, setActiveTab] = useState('ae_motion'); // 'ae_motion', 'transitions', 'luts', 'vfx', 'titles'
 
   const luts = [
     { id: 'kodak_2383', name: 'Kodak 2383 Film Print', desc: 'Hollywood standard print stock emulation with deep teal shadows & amber highlight roll-off.', tag: 'Hollywood 3D LUT' },
@@ -48,20 +52,7 @@ export default function VybeMotionStudio({
     { id: 'vignette', name: 'Anamorphic Vignette Falloff', desc: 'Gentle optical edge darkening focusing viewer attention on the subject.', icon: '🎬' }
   ];
 
-  const transitions = [
-    { id: 'dissolve', name: 'Crossfade Dissolve', icon: '⧖', cat: 'Dissolve', desc: 'Smooth optical blend' },
-    { id: 'wipeleft', name: 'Wipe (Left)', icon: '◀', cat: 'Wipe', desc: 'Leftward curtain wipe' },
-    { id: 'wiperight', name: 'Wipe (Right)', icon: '▶', cat: 'Wipe', desc: 'Rightward curtain wipe' },
-    { id: 'wipeup', name: 'Wipe (Up)', icon: '▲', cat: 'Wipe', desc: 'Vertical upward curtain' },
-    { id: 'slideleft', name: 'Push Slide (Left)', icon: '⇚', cat: 'Slide', desc: 'Dynamic camera push' },
-    { id: 'slideright', name: 'Push Slide (Right)', icon: '⇛', cat: 'Slide', desc: 'Right push motion' },
-    { id: 'circlecrop', name: 'Iris Circle Reveal', icon: '◉', cat: 'Iris', desc: 'Circular zoom aperture' },
-    { id: 'radial', name: 'Clock Radial Wipe', icon: '◔', cat: 'Iris', desc: '360° angular sweep' },
-    { id: 'zoomin', name: 'High-Speed Zoom', icon: '⊕', cat: 'Zoom', desc: 'Dynamic focal punch' },
-    { id: 'pixelize', name: '8-Bit Mosaic Dissolve', icon: '▦', cat: 'Retro', desc: 'Digital pixel reduction' },
-    { id: 'hblur', name: 'Horizontal Whip Blur', icon: '≋', cat: 'Blur', desc: 'Fast motion blur pan' },
-    { id: 'fadeblack', name: 'Dip to Black', icon: '▪', cat: 'Dip', desc: 'Color fade transition' }
-  ];
+  const transitions = AE_TRANSITIONS;
 
   const compositingModes = [
     { id: 'single', name: 'Single Master', desc: 'Sequential timeline without PIP' },
@@ -80,7 +71,25 @@ export default function VybeMotionStudio({
   return (
     <div className="flex flex-col h-full space-y-3">
       {/* Sub-navigation */}
-      <div className="flex items-center space-x-1 bg-slate-900 p-1 rounded-xl border border-slate-800 text-xs font-mono">
+      <div className="flex items-center space-x-1 bg-slate-900 p-1 rounded-xl border border-slate-800 text-[11px] font-mono">
+        <button
+          onClick={() => setActiveTab('ae_motion')}
+          className={`flex-1 py-1.5 rounded-lg flex items-center justify-center space-x-1 transition ${
+            activeTab === 'ae_motion' ? 'bg-gradient-to-r from-fuchsia-500 to-violet-600 text-white font-bold shadow' : 'text-slate-400 hover:text-white'
+          }`}
+        >
+          <Move className="w-3.5 h-3.5" />
+          <span>AE Motion</span>
+        </button>
+        <button
+          onClick={() => setActiveTab('transitions')}
+          className={`flex-1 py-1.5 rounded-lg flex items-center justify-center space-x-1 transition ${
+            activeTab === 'transitions' ? 'bg-amber-500 text-black font-bold shadow' : 'text-slate-400 hover:text-white'
+          }`}
+        >
+          <Layers className="w-3.5 h-3.5" />
+          <span>AE Transitions</span>
+        </button>
         <button
           onClick={() => setActiveTab('luts')}
           className={`flex-1 py-1.5 rounded-lg flex items-center justify-center space-x-1 transition ${
@@ -97,21 +106,12 @@ export default function VybeMotionStudio({
           }`}
         >
           <Zap className="w-3.5 h-3.5" />
-          <span>Frei0r VFX</span>
+          <span>VFX</span>
           {activeFrei0rEffects.length > 0 && (
             <span className="ml-0.5 px-1 rounded-full bg-cyan-400 text-black text-[9px]">
               {activeFrei0rEffects.length}
             </span>
           )}
-        </button>
-        <button
-          onClick={() => setActiveTab('transitions')}
-          className={`flex-1 py-1.5 rounded-lg flex items-center justify-center space-x-1 transition ${
-            activeTab === 'transitions' ? 'bg-amber-500 text-black font-bold shadow' : 'text-slate-400 hover:text-white'
-          }`}
-        >
-          <Layers className="w-3.5 h-3.5" />
-          <span>Transitions</span>
         </button>
         <button
           onClick={() => setActiveTab('titles')}
@@ -123,6 +123,115 @@ export default function VybeMotionStudio({
           <span>Titles</span>
         </button>
       </div>
+
+      {/* Tab 0: Adobe After Effects Lite Motion & Keyframe Curves */}
+      {activeTab === 'ae_motion' && (
+        <div className="bg-slate-900/90 border border-slate-800 rounded-xl p-3 space-y-2.5 overflow-y-auto max-h-[360px]">
+          <div className="flex items-center justify-between pb-1 border-b border-slate-800">
+            <div>
+              <span className="text-xs font-mono font-bold text-fuchsia-300 uppercase">
+                After Effects Lite — Motion & Keyframes
+              </span>
+              <div className="text-[10px] font-mono text-slate-400">
+                Target: {selectedClip ? selectedClip.name : 'Select a clip on timeline (or applies to active clip)'}
+              </div>
+            </div>
+            <span className="px-2 py-0.5 rounded bg-fuchsia-950 border border-fuchsia-700/70 text-[9px] font-mono text-fuchsia-300 font-bold">
+              LIVE GPU PREVIEW
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {AE_MOTION_PRESETS.map((preset) => {
+              const isSelected = (selectedClip?.motion_preset || 'none') === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  onClick={() =>
+                    onUpdateClipMotion &&
+                    onUpdateClipMotion({
+                      motion_preset: preset.id,
+                      keyframes: { ...preset.keyframes },
+                    })
+                  }
+                  className={`p-2.5 rounded-xl border text-left transition flex flex-col justify-between ${
+                    isSelected
+                      ? 'bg-fuchsia-950/70 border-fuchsia-400 ring-1 ring-fuchsia-400/70 shadow-md shadow-fuchsia-500/20'
+                      : 'bg-slate-950/60 border-slate-800 hover:border-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="font-mono text-xs font-bold text-slate-100">{preset.name}</span>
+                    <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-fuchsia-300">
+                      {preset.tag}
+                    </span>
+                  </div>
+                  <p className="text-[10px] text-slate-400 mt-1">{preset.desc}</p>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Easing Curve & Scale Keyframe Fine-Tuning */}
+          <div className="p-2.5 rounded-lg bg-black/40 border border-slate-800 space-y-2 text-[11px] font-mono">
+            <div className="flex items-center justify-between">
+              <span className="text-slate-400">Easing Curve:</span>
+              <select
+                value={selectedClip?.keyframes?.easing || 'easy_ease'}
+                onChange={(e) =>
+                  onUpdateClipMotion &&
+                  onUpdateClipMotion({
+                    keyframes: { ...(selectedClip?.keyframes || {}), easing: e.target.value },
+                  })
+                }
+                className="bg-slate-900 border border-slate-700 rounded px-2 py-0.5 text-cyan-300 text-[11px]"
+              >
+                <option value="easy_ease">Easy Ease (Cubic)</option>
+                <option value="ease_out_expo">AE Ease Out Expo (Snap)</option>
+                <option value="ease_in_expo">AE Ease In Expo</option>
+                <option value="overshoot_back">Elastic Overshoot</option>
+                <option value="linear">Linear</option>
+              </select>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="flex flex-col space-y-1 text-slate-400">
+                <span>Start Scale: {(selectedClip?.keyframes?.scaleStart ?? 1).toFixed(2)}x</span>
+                <input
+                  type="range"
+                  min="0.7"
+                  max="1.6"
+                  step="0.02"
+                  value={selectedClip?.keyframes?.scaleStart ?? 1}
+                  onChange={(e) =>
+                    onUpdateClipMotion &&
+                    onUpdateClipMotion({
+                      keyframes: { ...(selectedClip?.keyframes || {}), scaleStart: parseFloat(e.target.value) },
+                    })
+                  }
+                  className="accent-fuchsia-400"
+                />
+              </label>
+              <label className="flex flex-col space-y-1 text-slate-400">
+                <span>End Scale: {(selectedClip?.keyframes?.scaleEnd ?? 1).toFixed(2)}x</span>
+                <input
+                  type="range"
+                  min="0.7"
+                  max="1.6"
+                  step="0.02"
+                  value={selectedClip?.keyframes?.scaleEnd ?? 1}
+                  onChange={(e) =>
+                    onUpdateClipMotion &&
+                    onUpdateClipMotion({
+                      keyframes: { ...(selectedClip?.keyframes || {}), scaleEnd: parseFloat(e.target.value) },
+                    })
+                  }
+                  className="accent-fuchsia-400"
+                />
+              </label>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Tab 1: 3D LUT Hollywood Cinema Stocks */}
       {activeTab === 'luts' && (

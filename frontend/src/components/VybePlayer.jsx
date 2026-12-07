@@ -5,6 +5,8 @@ import {
   RotateCcw, 
   SkipBack, 
   SkipForward, 
+  ChevronLeft,
+  ChevronRight,
   Maximize2, 
   Smartphone, 
   Tv, 
@@ -15,10 +17,12 @@ import {
   VolumeX
 } from 'lucide-react';
 import { resolveAudioUrl } from '../config/api';
+import { evaluateClipMotionStyle, formatSMPTE, snapToFrame } from '../utils/aeMotionEngine';
 
 export default function VybePlayer({
   currentTime,
   duration,
+  fps = 30,
   isPlaying,
   onPlay,
   onPause,
@@ -26,6 +30,9 @@ export default function VybePlayer({
   aspectRatio = '16:9',
   onAspectRatioChange,
   activeVideoUrl,
+  activeClip = null,
+  selectedTransition = 'dissolve',
+  transitionDuration = 0.6,
   colorGrade = 'clean',
   activeFrei0rEffects = [],
   activeOverlayTitle = '',
@@ -42,12 +49,21 @@ export default function VybePlayer({
     }
   }, [playbackSpeed]);
 
-  // Synchronize HTML5 video element with parent currentTime state
+  // Synchronize HTML5 video element with active clip's source in-point + playhead (frame-accurate)
   useEffect(() => {
-    if (videoRef.current && Math.abs(videoRef.current.currentTime - currentTime) > 0.3) {
-      videoRef.current.currentTime = currentTime;
+    if (!videoRef.current) return;
+    const clipLocalTime = activeClip
+      ? Math.max(0, (activeClip.in_point || 0) + (currentTime - (activeClip.start_time || 0)))
+      : currentTime;
+    const threshold = isPlaying ? 0.25 : 1 / Math.max(24, fps || 30) * 0.5;
+    if (Math.abs(videoRef.current.currentTime - clipLocalTime) > threshold) {
+      try {
+        videoRef.current.currentTime = clipLocalTime;
+      } catch {
+        // Ignore if metadata not loaded yet
+      }
     }
-  }, [currentTime]);
+  }, [currentTime, activeClip, isPlaying, fps]);
 
   // Synchronize playback state
   useEffect(() => {
@@ -59,13 +75,15 @@ export default function VybePlayer({
     }
   }, [isPlaying]);
 
-  const formatTimecode = (sec) => {
-    const s = Math.max(0, sec || 0);
-    const m = Math.floor(s / 60);
-    const remSec = Math.floor(s % 60);
-    const frames = Math.floor((s - Math.floor(s)) * 30);
-    return `${m.toString().padStart(2, '0')}:${remSec.toString().padStart(2, '0')}:${frames.toString().padStart(2, '0')}`;
+  const formatTimecode = (sec) => formatSMPTE(sec, fps);
+
+  const stepFrames = (deltaFrames) => {
+    if (!onSeek) return;
+    const next = snapToFrame(currentTime + deltaFrames / (fps || 30), fps);
+    onSeek(Math.max(0, Math.min(duration, next)));
   };
+
+  const motionStyle = evaluateClipMotionStyle(activeClip, currentTime, selectedTransition, transitionDuration);
 
   const getColorFilter = () => {
     let base = 'none';
@@ -166,9 +184,12 @@ export default function VybePlayer({
             <video
               ref={videoRef}
               src={resolveAudioUrl(activeVideoUrl)}
-              className="w-full h-full object-contain"
-              style={{ filter: getColorFilter() }}
-              onTimeUpdate={(e) => onSeek && onSeek(e.target.currentTime)}
+              className="w-full h-full object-contain will-change-transform"
+              style={{
+                filter: [getColorFilter() !== 'none' ? getColorFilter() : '', motionStyle.extraFilter].filter(Boolean).join(' ') || 'none',
+                transform: motionStyle.transform,
+                opacity: motionStyle.opacity,
+              }}
               playsInline
               loop
             />
@@ -195,6 +216,14 @@ export default function VybePlayer({
                 Import a video clip or load the demonstration showreel to begin timeline editing.
               </p>
             </div>
+          )}
+
+          {/* AE-Lite Optical Flash / Film Burn Transition Overlay */}
+          {motionStyle.flashOverlay && (
+            <div
+              className="absolute inset-0 pointer-events-none mix-blend-screen"
+              style={{ background: motionStyle.flashOverlay }}
+            />
           )}
 
           {/* Dynamic Active Title Overlay */}
@@ -272,32 +301,52 @@ export default function VybePlayer({
           </button>
         </div>
 
-        {/* Playback Controls */}
-        <div className="flex items-center space-x-2">
+        {/* Frame-Accurate Playback Controls */}
+        <div className="flex items-center space-x-1.5">
           <button
             onClick={() => onSeek && onSeek(0)}
-            title="Jump to Start"
+            title="Jump to Start (Home)"
             className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-cyan-400 transition"
           >
-            <RotateCcw className="w-4 h-4" />
+            <RotateCcw className="w-3.5 h-3.5" />
           </button>
           <button
-            onClick={() => onSeek && onSeek(Math.max(0, currentTime - 1.0))}
-            title="Step Back 1s"
-            className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-cyan-400 transition"
+            onClick={() => stepFrames(-10)}
+            title="Step Back 10 Frames (Shift + ←)"
+            className="px-1.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-[10px] font-mono text-slate-400 hover:text-cyan-400 transition"
           >
-            <SkipBack className="w-4 h-4" />
+            -10f
+          </button>
+          <button
+            onClick={() => stepFrames(-1)}
+            title="Previous Frame (, or ←)"
+            className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-200 hover:text-cyan-400 hover:border-cyan-500/60 transition"
+          >
+            <ChevronLeft className="w-4 h-4" />
           </button>
           <button
             onClick={isPlaying ? onPause : onPlay}
-            title={isPlaying ? "Pause Video" : "Play Video"}
+            title={isPlaying ? "Pause Video (Space)" : "Play Video (Space)"}
             className="px-4 py-1.5 rounded-lg bg-gradient-to-r from-cyan-400 to-sky-500 text-black font-bold text-xs flex items-center space-x-1.5 shadow-md shadow-cyan-500/20 hover:scale-105 transition"
           >
             {isPlaying ? <Pause className="w-4 h-4 fill-black" /> : <Play className="w-4 h-4 fill-black" />}
             <span>{isPlaying ? 'PAUSE' : 'PLAY'}</span>
           </button>
           <button
-            onClick={() => onSeek && onSeek(Math.min(duration, currentTime + 1.0))}
+            onClick={() => stepFrames(1)}
+            title="Next Frame (. or →)"
+            className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-200 hover:text-cyan-400 hover:border-cyan-500/60 transition"
+          >
+            <ChevronRight className="w-4 h-4" />
+          </button>
+          <button
+            onClick={() => stepFrames(10)}
+            title="Step Forward 10 Frames (Shift + →)"
+            className="px-1.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-[10px] font-mono text-slate-400 hover:text-cyan-400 transition"
+          >
+            +10f
+          </button>
+        </div>
             title="Step Forward 1s"
             className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-cyan-400 transition"
           >
