@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from app.config import settings
@@ -186,6 +186,25 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def gdrive_user_session_middleware(request: Request, call_next):
+    """Binds the signed-in user's Google Drive OAuth session to the current request context."""
+    session_token = request.headers.get("x-gdrive-session")
+    if not session_token:
+        auth_hdr = request.headers.get("authorization", "")
+        if auth_hdr.lower().startswith("bearer "):
+            session_token = auth_hdr[7:].strip()
+    if not session_token:
+        session_token = request.query_params.get("gdrive_session")
+
+    sess = GDriveStorageService.get_session_by_token(session_token) if session_token else None
+    ctx_token = GDriveStorageService.set_user_session(sess)
+    try:
+        return await call_next(request)
+    finally:
+        GDriveStorageService.reset_user_session(ctx_token)
+
 # Instantiate Agents
 prod_manager = ProductionManagerAgent()
 analyst_agent = AudioAnalystAgent()
@@ -315,11 +334,88 @@ async def health_check():
     }
 
 
+def _resolve_oauth_redirect_uri(request: Request) -> str:
+    """Determines the Google OAuth2 callback URL (respecting reverse proxy & env override)."""
+    override = os.getenv("GDRIVE_REDIRECT_URI", "").strip()
+    if override:
+        return override
+    proto = request.headers.get("x-forwarded-proto") or request.url.scheme
+    host = request.headers.get("host") or request.url.netloc
+    if "n8n.rydetechglobal.com" in host:
+        return "https://n8n.rydetechglobal.com/soniq-api/api/v1/auth/google/callback"
+    return f"{proto}://{host}/api/v1/auth/google/callback"
+
+
+@app.get("/api/v1/auth/google/login")
+async def google_oauth_login(request: Request, return_to: str = ""):
+    """Initiates per-user Google Sign-In so each user's uploads go to their own Google Drive."""
+    redirect_uri = _resolve_oauth_redirect_uri(request)
+    safe_return = return_to.strip() or request.headers.get("referer") or "/"
+    auth_url = GDriveStorageService.build_oauth_login_url(redirect_uri=redirect_uri, return_to=safe_return)
+    return RedirectResponse(url=auth_url, status_code=302)
+
+
+@app.get("/api/v1/auth/google/callback")
+async def google_oauth_callback(
+    request: Request,
+    code: Optional[str] = None,
+    state: Optional[str] = None,
+    error: Optional[str] = None,
+):
+    """Handles Google OAuth2 callback, provisions user's Drive folders, and redirects with session hash."""
+    if error:
+        raise HTTPException(status_code=400, detail=f"Google Sign-In was cancelled or denied: {error}")
+    if not code or not state:
+        raise HTTPException(status_code=400, detail="Missing OAuth code or state parameter.")
+
+    redirect_uri = _resolve_oauth_redirect_uri(request)
+    session_token, return_to, _ = GDriveStorageService.exchange_oauth_callback(
+        code=code, state=state, redirect_uri=redirect_uri
+    )
+    sep = "&" if "#" in return_to else "#"
+    return RedirectResponse(url=f"{return_to}{sep}soniq_gdrive_session={session_token}", status_code=302)
+
+
+@app.get("/api/v1/auth/google/me")
+async def google_oauth_me():
+    """Returns the currently signed-in user's Google Drive profile and storage status."""
+    sess = GDriveStorageService.get_current_user_session()
+    if not sess:
+        return {
+            "authenticated": False,
+            "auth_mode": "per_user_google_oauth",
+            "storage_backend": "user_google_drive",
+        }
+    return {
+        "authenticated": True,
+        "auth_mode": "per_user_google_oauth",
+        "storage_backend": "user_google_drive",
+        "email": sess.get("email"),
+        "name": sess.get("name"),
+        "picture": sess.get("picture"),
+        "root_folder_id": sess.get("root_folder_id"),
+    }
+
+
+@app.post("/api/v1/auth/google/logout")
+async def google_oauth_logout(request: Request):
+    """Logs out the user's Google Drive session."""
+    session_token = request.headers.get("x-gdrive-session")
+    if not session_token:
+        auth_hdr = request.headers.get("authorization", "")
+        if auth_hdr.lower().startswith("bearer "):
+            session_token = auth_hdr[7:].strip()
+    if session_token:
+        GDriveStorageService.delete_session(session_token)
+    return {"authenticated": False, "logged_out": True}
+
+
 @app.get("/api/v1/storage/status")
 async def get_storage_status():
     """Returns Google Drive cloud storage status and file counts per category."""
     enabled = GDriveStorageService.is_enabled()
-    gdrive_files = GDriveStorageService.list_files("all") if enabled else []
+    sess = GDriveStorageService.get_current_user_session()
+    gdrive_files = GDriveStorageService.list_files("all", include_system=False) if (enabled and sess) else []
     by_cat: Dict[str, int] = {}
     total_bytes = 0
     for f in gdrive_files:
@@ -327,9 +423,12 @@ async def get_storage_status():
         by_cat[cat] = by_cat.get(cat, 0) + 1
         total_bytes += int(f.get("size_bytes") or 0)
     return {
-        "storage_backend": "google_drive" if enabled else "local",
+        "storage_backend": "user_google_drive" if enabled else "local",
+        "auth_mode": "per_user_google_oauth",
+        "authenticated": bool(sess),
+        "user_email": sess.get("email") if sess else None,
         "gdrive_enabled": enabled,
-        "gdrive_root_folder_id": os.getenv("GDRIVE_ROOT_FOLDER_ID", "") if enabled else None,
+        "gdrive_root_folder_id": sess.get("root_folder_id") if sess else None,
         "gdrive_total_files": len(gdrive_files),
         "gdrive_total_size_mb": round(total_bytes / (1024 * 1024), 2),
         "gdrive_files_by_category": by_cat,
@@ -375,7 +474,10 @@ def _resolve_audio_path(file_path: str):
 
 @app.post("/api/v1/audio/upload")
 async def upload_audio(file: UploadFile = File(...)):
-    """Non-destructive upload of audio files directly to Google Drive (not stored on VPS)."""
+    """Non-destructive upload of audio files directly to the signed-in user's Google Drive (not stored on VPS)."""
+    if GDriveStorageService.is_enabled():
+        GDriveStorageService.require_user_session()
+
     ext = file.filename.split(".")[-1].lower() if file.filename else ""
     if ext not in settings.SUPPORTED_IMPORT_FORMATS:
         raise HTTPException(
@@ -1587,10 +1689,13 @@ async def upload_media_asset(
     project_id: Optional[str] = Form(None)
 ):
     """
-    Non-destructively imports a media asset (Video, Audio, Image) to Google Drive.
+    Non-destructively imports a media asset (Video, Audio, Image) to the signed-in user's Google Drive.
     Uses a short-lived temp directory for FFprobe, proxy, thumbnail, filmstrip, and audio extraction,
-    then uploads everything to Google Drive and deletes all temporary VPS files.
+    then uploads everything to the user's Google Drive and deletes all temporary VPS files.
     """
+    if GDriveStorageService.is_enabled():
+        GDriveStorageService.require_user_session()
+
     with tempfile.TemporaryDirectory(prefix="vybe_upload_") as tmpdir:
         temp_dest = Path(tmpdir) / f"temp_{uuid.uuid4().hex[:8]}_{file.filename}"
         with open(temp_dest, "wb") as f:
