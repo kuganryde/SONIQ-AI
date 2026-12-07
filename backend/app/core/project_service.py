@@ -272,6 +272,7 @@ class ProjectService:
             stored_file_path = str(dest_path)
 
         # 5. Insert Record into media_assets
+        owner_sub = GDriveStorageService.get_current_owner_sub()
         conn = get_connection()
         try:
             with conn:
@@ -281,15 +282,15 @@ class ProjectService:
                         id, project_id, file_name, file_path, proxy_path, thumbnail_path,
                         filmstrip_paths, media_type, format_name, duration_seconds, file_size_bytes,
                         width, height, frame_rate, video_codec, audio_codec, audio_channels,
-                        audio_sample_rate, waveform_preview, has_proxy, checksum_sha256, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        audio_sample_rate, waveform_preview, has_proxy, checksum_sha256, owner_sub, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         asset_id, project_id, original_filename, stored_file_path, stored_proxy_path, stored_thumb_path,
                         json.dumps(stored_filmstrip), meta.media_type, meta.format_name, meta.duration_seconds,
                         meta.file_size_bytes, meta.width, meta.height, meta.frame_rate, meta.video_codec,
                         meta.audio_codec, meta.audio_channels, meta.audio_sample_rate, json.dumps(waveform),
-                        has_proxy, meta.checksum_sha256, now
+                        has_proxy, meta.checksum_sha256, owner_sub, now
                     )
                 )
             return ProjectService.get_asset(asset_id)
@@ -327,12 +328,13 @@ class ProjectService:
 
     @staticmethod
     def list_assets(project_id: Optional[str] = None, media_type: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Lists media assets with optional project and media type filtering."""
+        """Lists media assets for the active user (plus system demo assets)."""
+        owner_sub = GDriveStorageService.get_current_owner_sub()
         conn = get_connection()
         try:
             cur = conn.cursor()
-            query = "SELECT * FROM media_assets WHERE 1=1"
-            params = []
+            query = "SELECT * FROM media_assets WHERE (owner_sub = ? OR owner_sub = 'system' OR owner_sub IS NULL)"
+            params: List[Any] = [owner_sub]
             if project_id:
                 query += " AND project_id = ?"
                 params.append(project_id)
