@@ -115,6 +115,17 @@ def init_db():
                 completed_at TEXT,
                 FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL
             );
+
+            CREATE TABLE IF NOT EXISTS gdrive_files (
+                file_id TEXT PRIMARY KEY,
+                category TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                mime_type TEXT DEFAULT 'application/octet-stream',
+                size_bytes INTEGER DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_gdrive_files_filename ON gdrive_files(filename);
+            CREATE INDEX IF NOT EXISTS idx_gdrive_files_category ON gdrive_files(category);
             """)
         logger.info("VYBE SQLite database initialized successfully.")
     finally:
