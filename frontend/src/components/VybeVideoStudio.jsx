@@ -25,17 +25,19 @@ import VybeUpliftBanner from './VybeUpliftBanner';
 import VybeHITLModal from './VybeHITLModal';
 import VybeNLESuitePanel from './VybeNLESuitePanel';
 import { apiUrl, safeFetchJson, resolveAudioUrl } from '../config/api';
+import { snapToFrame } from '../utils/aeMotionEngine';
 
 export default function VybeVideoStudio({ onTransferAudioToSoniq }) {
   const [activePanel, setActivePanel] = useState('assets'); // 'assets', 'director', 'motion', 'social', 'render'
   const [aspectRatio, setAspectRatio] = useState('16:9');
+  const [fps, setFps] = useState(30);
   const [currentTime, setCurrentTime] = useState(0.0);
   const [duration, setDuration] = useState(30.0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [colorGrade, setColorGrade] = useState('kodak_2383');
   const [activeFrei0rEffects, setActiveFrei0rEffects] = useState(['glow:0.4']);
-  const [selectedTransition, setSelectedTransition] = useState('wipeleft');
-  const [transitionDuration, setTransitionDuration] = useState(0.75);
+  const [selectedTransition, setSelectedTransition] = useState('ae_whip_left');
+  const [transitionDuration, setTransitionDuration] = useState(0.6);
   const [renderEngine, setRenderEngine] = useState('auto');
   const [pipMode, setPipMode] = useState('single');
   const [showSafeZones, setShowSafeZones] = useState(false);
@@ -45,6 +47,9 @@ export default function VybeVideoStudio({ onTransferAudioToSoniq }) {
   const [videoClips, setVideoClips] = useState([]);
   const [audioClips, setAudioClips] = useState([]);
   const [overlayClips, setOverlayClips] = useState([]);
+  const [selectedClipId, setSelectedClipId] = useState(null);
+  const [historyPast, setHistoryPast] = useState([]);
+  const [historyFuture, setHistoryFuture] = useState([]);
   const [isLoadingDemo, setIsLoadingDemo] = useState(false);
   const [projectName, setProjectName] = useState('VYBE Cinematic Showreel');
   const [isHITLOpen, setIsHITLOpen] = useState(false);
@@ -168,10 +173,40 @@ export default function VybeVideoStudio({ onTransferAudioToSoniq }) {
     return () => cancelAnimationFrame(animFrame);
   }, [isPlaying, duration]);
 
+  const pushUndoSnapshot = () => {
+    setHistoryPast((prev) => [...prev.slice(-29), { videoClips, audioClips, overlayClips }]);
+    setHistoryFuture([]);
+  };
+
+  const handleUndo = () => {
+    setHistoryPast((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setHistoryFuture((f) => [{ videoClips, audioClips, overlayClips }, ...f.slice(0, 29)]);
+      setVideoClips(last.videoClips);
+      setAudioClips(last.audioClips);
+      setOverlayClips(last.overlayClips);
+      return prev.slice(0, -1);
+    });
+  };
+
+  const handleRedo = () => {
+    setHistoryFuture((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev[0];
+      setHistoryPast((p) => [...p.slice(-29), { videoClips, audioClips, overlayClips }]);
+      setVideoClips(next.videoClips);
+      setAudioClips(next.audioClips);
+      setOverlayClips(next.overlayClips);
+      return prev.slice(1);
+    });
+  };
+
   const handleAddAssetToTimeline = (asset) => {
+    pushUndoSnapshot();
     const newClipId = `clip_v_${Date.now()}`;
-    const startTime = currentTime;
-    const clipDur = asset.duration_seconds || 4.0;
+    const startTime = snapToFrame(currentTime, fps);
+    const clipDur = snapToFrame(asset.duration_seconds || 4.0, fps);
 
     const newVideoClip = {
       id: newClipId,
@@ -179,11 +214,14 @@ export default function VybeVideoStudio({ onTransferAudioToSoniq }) {
       asset_id: asset.id,
       start_time: startTime,
       duration: clipDur,
+      in_point: 0,
+      motion_preset: 'none',
       file_path: asset.file_path,
       stream_url: asset.proxy_stream_url || asset.stream_url
     };
 
-    setVideoClips(prev => [...prev, newVideoClip]);
+    setVideoClips(prev => [...prev, newVideoClip].sort((a, b) => a.start_time - b.start_time));
+    setSelectedClipId(newClipId);
     if (asset.audio_codec) {
       setAudioClips(prev => [
         ...prev,
@@ -192,7 +230,8 @@ export default function VybeVideoStudio({ onTransferAudioToSoniq }) {
           name: `Audio: ${asset.file_name}`,
           asset_id: asset.id,
           start_time: startTime,
-          duration: clipDur
+          duration: clipDur,
+          in_point: 0
         }
       ]);
     }
@@ -202,32 +241,174 @@ export default function VybeVideoStudio({ onTransferAudioToSoniq }) {
     }
   };
 
-  const handleSplitClip = (splitTime) => {
-    setVideoClips(prev => {
-      const idx = prev.findIndex(c => splitTime > c.start_time && splitTime < c.start_time + c.duration);
+  // Patch or Ripple-Insert a media clip directly at the exact playhead frame
+  const handlePatchAssetAtPlayhead = (asset, mode = 'ripple') => {
+    pushUndoSnapshot();
+    const t = snapToFrame(currentTime, fps);
+    const clipDur = snapToFrame(asset.duration_seconds || 4.0, fps);
+    const newId = `clip_patch_${Date.now()}`;
+    const newClip = {
+      id: newId,
+      name: asset.file_name,
+      asset_id: asset.id,
+      start_time: t,
+      duration: clipDur,
+      in_point: 0,
+      motion_preset: 'none',
+      file_path: asset.file_path,
+      stream_url: asset.proxy_stream_url || asset.stream_url
+    };
+
+    setVideoClips((prev) => {
+      const next = [];
+      for (const c of prev) {
+        const cEnd = c.start_time + c.duration;
+        if (mode === 'ripple') {
+          if (cEnd <= t) {
+            next.push(c);
+          } else if (c.start_time >= t) {
+            next.push({ ...c, start_time: snapToFrame(c.start_time + clipDur, fps) });
+          } else {
+            // Split clip at playhead, insert newClip in middle, shift tail downstream
+            const leftDur = snapToFrame(t - c.start_time, fps);
+            const rightDur = snapToFrame(c.duration - leftDur, fps);
+            next.push({ ...c, duration: leftDur });
+            next.push({
+              ...c,
+              id: `${c.id}_tail_${Date.now()}`,
+              start_time: snapToFrame(t + clipDur, fps),
+              duration: rightDur,
+              in_point: snapToFrame((c.in_point || 0) + leftDur, fps)
+            });
+          }
+        } else {
+          // Overwrite patch: trim or split clips overlapping [t, t + clipDur]
+          const pEnd = t + clipDur;
+          if (cEnd <= t || c.start_time >= pEnd) {
+            next.push(c);
+          } else {
+            if (c.start_time < t) {
+              next.push({ ...c, duration: snapToFrame(t - c.start_time, fps) });
+            }
+            if (cEnd > pEnd) {
+              const cutOffset = snapToFrame(pEnd - c.start_time, fps);
+              next.push({
+                ...c,
+                id: `${c.id}_after_${Date.now()}`,
+                start_time: pEnd,
+                duration: snapToFrame(cEnd - pEnd, fps),
+                in_point: snapToFrame((c.in_point || 0) + cutOffset, fps)
+              });
+            }
+          }
+        }
+      }
+      next.push(newClip);
+      return next.sort((a, b) => a.start_time - b.start_time);
+    });
+
+    setSelectedClipId(newId);
+    setActiveVideoUrl(asset.proxy_stream_url || asset.stream_url);
+    if (t + clipDur + 4 > duration) {
+      setDuration(t + clipDur + 6.0);
+    }
+  };
+
+  const handleUpdateClip = (trackType, clipId, updates, commitSnapshot = false) => {
+    if (commitSnapshot) {
+      pushUndoSnapshot();
+      if (Object.keys(updates).length === 0) return;
+    }
+    const updater = (prev) =>
+      prev.map((c) => (c.id === clipId ? { ...c, ...updates } : c));
+    if (trackType === 'video') setVideoClips(updater);
+    else if (trackType === 'audio') setAudioClips(updater);
+    else if (trackType === 'overlay') setOverlayClips(updater);
+  };
+
+  const handleUpdateClipMotion = (motionUpdates) => {
+    const targetClip =
+      videoClips.find((c) => c.id === selectedClipId) ||
+      videoClips.find((c) => currentTime >= c.start_time && currentTime < c.start_time + c.duration) ||
+      videoClips[0];
+    if (!targetClip) return;
+    pushUndoSnapshot();
+    setSelectedClipId(targetClip.id);
+    setVideoClips((prev) =>
+      prev.map((c) => (c.id === targetClip.id ? { ...c, ...motionUpdates } : c))
+    );
+  };
+
+  const handleSplitClip = (rawSplitTime) => {
+    const splitTime = snapToFrame(rawSplitTime, fps);
+    const minSlice = 1 / (fps || 30);
+    const hasMatch = videoClips.some(
+      (c) => splitTime > c.start_time + minSlice && splitTime < c.start_time + c.duration - minSlice
+    );
+    if (!hasMatch) return;
+
+    pushUndoSnapshot();
+    const newSecondId = `clip_split_${Date.now()}`;
+    setVideoClips((prev) => {
+      const idx = prev.findIndex(
+        (c) => splitTime > c.start_time + minSlice && splitTime < c.start_time + c.duration - minSlice
+      );
       if (idx === -1) return prev;
       const target = prev[idx];
-      const firstPartDur = splitTime - target.start_time;
-      const secondPartDur = target.duration - firstPartDur;
+      const firstPartDur = snapToFrame(splitTime - target.start_time, fps);
+      const secondPartDur = snapToFrame(target.duration - firstPartDur, fps);
 
       const firstPart = { ...target, duration: firstPartDur };
       const secondPart = {
         ...target,
-        id: `clip_split_${Date.now()}`,
+        id: newSecondId,
         start_time: splitTime,
-        duration: secondPartDur
+        duration: secondPartDur,
+        in_point: snapToFrame((target.in_point || 0) + firstPartDur, fps)
       };
 
       const copy = [...prev];
       copy.splice(idx, 1, firstPart, secondPart);
       return copy;
     });
+    setSelectedClipId(newSecondId);
   };
 
-  const handleDeleteClip = (clipId) => {
-    setVideoClips(prev => prev.filter(c => c.id !== clipId));
-    setAudioClips(prev => prev.filter(c => c.id !== clipId));
-    setOverlayClips(prev => prev.filter(c => c.id !== clipId));
+  const handleDuplicateClip = (clipId) => {
+    const target = videoClips.find((c) => c.id === clipId);
+    if (!target) return;
+    pushUndoSnapshot();
+    const dupId = `clip_dup_${Date.now()}`;
+    const dup = {
+      ...target,
+      id: dupId,
+      name: `${target.name} (Copy)`,
+      start_time: snapToFrame(target.start_time + target.duration, fps)
+    };
+    setVideoClips((prev) => [...prev, dup].sort((a, b) => a.start_time - b.start_time));
+    setSelectedClipId(dupId);
+    if (dup.start_time + dup.duration > duration) {
+      setDuration(dup.start_time + dup.duration + 5.0);
+    }
+  };
+
+  const handleDeleteClip = (clipId, ripple = true) => {
+    pushUndoSnapshot();
+    setVideoClips((prev) => {
+      const target = prev.find((c) => c.id === clipId);
+      const remaining = prev.filter((c) => c.id !== clipId);
+      if (ripple && target) {
+        return remaining.map((c) =>
+          c.start_time > target.start_time
+            ? { ...c, start_time: Math.max(0, snapToFrame(c.start_time - target.duration, fps)) }
+            : c
+        );
+      }
+      return remaining;
+    });
+    setAudioClips((prev) => prev.filter((c) => c.id !== clipId));
+    setOverlayClips((prev) => prev.filter((c) => c.id !== clipId));
+    if (selectedClipId === clipId) setSelectedClipId(null);
   };
 
   const handleQuickTrimTail = (deltaSec) => {
@@ -528,6 +709,13 @@ export default function VybeVideoStudio({ onTransferAudioToSoniq }) {
                 pipMode={pipMode}
                 onSelectPipMode={(pm) => setPipMode(pm)}
                 onAddTitleOverlay={handleAddTitleOverlay}
+                selectedClip={
+                  videoClips.find((c) => c.id === selectedClipId) ||
+                  videoClips.find((c) => currentTime >= c.start_time && currentTime < c.start_time + c.duration) ||
+                  videoClips[0] ||
+                  null
+                }
+                onUpdateClipMotion={handleUpdateClipMotion}
               />
             )}
 
@@ -563,13 +751,21 @@ export default function VybeVideoStudio({ onTransferAudioToSoniq }) {
           <VybePlayer
             currentTime={currentTime}
             duration={duration}
+            fps={fps}
             isPlaying={isPlaying}
             onPlay={() => setIsPlaying(true)}
             onPause={() => setIsPlaying(false)}
-            onSeek={(t) => setCurrentTime(t)}
+            onSeek={(t) => setCurrentTime(snapToFrame(t, fps))}
             aspectRatio={aspectRatio}
             onAspectRatioChange={(ar) => setAspectRatio(ar)}
             activeVideoUrl={activeVideoUrl}
+            activeClip={
+              videoClips.find((c) => currentTime >= c.start_time && currentTime < c.start_time + c.duration) ||
+              videoClips[0] ||
+              null
+            }
+            selectedTransition={selectedTransition}
+            transitionDuration={transitionDuration}
             colorGrade={colorGrade}
             activeFrei0rEffects={activeFrei0rEffects}
             activeOverlayTitle={activeOverlayTitle}
@@ -580,18 +776,33 @@ export default function VybeVideoStudio({ onTransferAudioToSoniq }) {
         </div>
       </div>
 
-      {/* 3. Bottom Multitrack Timeline & Editing Workspace */}
+      {/* 3. Bottom Frame-Accurate Multitrack Timeline & Editing Workspace */}
       <VybeTimeline
         duration={duration}
         currentTime={currentTime}
-        onSeek={(t) => setCurrentTime(t)}
+        fps={fps}
+        onChangeFps={(nextFps) => setFps(nextFps)}
+        isPlaying={isPlaying}
+        onTogglePlay={() => setIsPlaying((p) => !p)}
+        onSeek={(t) => setCurrentTime(snapToFrame(t, fps))}
         videoClips={videoClips}
         audioClips={audioClips}
         overlayClips={overlayClips}
+        assets={assets}
+        selectedClipId={selectedClipId}
+        onSelectClip={setSelectedClipId}
         selectedTransition={selectedTransition}
         transitionDuration={transitionDuration}
+        onSelectTransition={(t) => setSelectedTransition(t)}
         onSplitClip={handleSplitClip}
         onDeleteClip={handleDeleteClip}
+        onDuplicateClip={handleDuplicateClip}
+        onUpdateClip={handleUpdateClip}
+        onPatchAssetAtPlayhead={handlePatchAssetAtPlayhead}
+        canUndo={historyPast.length > 0}
+        canRedo={historyFuture.length > 0}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
         onSendToSoniq={onTransferAudioToSoniq}
       />
 
