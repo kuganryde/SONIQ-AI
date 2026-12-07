@@ -18,10 +18,12 @@ import {
   CheckCircle2,
   Share2,
   Film,
-  Video
+  Video,
+  HardDrive,
+  LogOut
 } from 'lucide-react';
 import { audioEngine } from '../audio/WebAudioEngine';
-import { apiUrl } from '../config/api';
+import { apiUrl, clearGDriveSession, getGDriveSession, getGoogleLoginUrl } from '../config/api';
 
 export default function Navbar({ 
   activeTab, 
@@ -33,6 +35,7 @@ export default function Navbar({
   const [isSoundLogoPlaying, setIsSoundLogoPlaying] = useState(false);
   const [showBrandModal, setShowBrandModal] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [gdriveUser, setGdriveUser] = useState(null);
 
   useEffect(() => {
     const unsubscribe = audioEngine.onSoundLogoStateChange(playing => {
@@ -40,6 +43,43 @@ export default function Navbar({
     });
     return () => unsubscribe();
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    const loadGDriveUser = async () => {
+      try {
+        const res = await fetch(apiUrl('/api/v1/auth/google/me'));
+        if (!res.ok) return;
+        const data = await res.json();
+        if (active) {
+          if (data.authenticated) {
+            setGdriveUser(data);
+          } else {
+            setGdriveUser(null);
+            if (getGDriveSession()) clearGDriveSession();
+          }
+        }
+      } catch {
+        // Ignore transient network errors on initial load
+      }
+    };
+    loadGDriveUser();
+    return () => { active = false; };
+  }, []);
+
+  const handleGoogleSignIn = () => {
+    window.location.href = getGoogleLoginUrl();
+  };
+
+  const handleGoogleSignOut = async () => {
+    try {
+      await fetch(apiUrl('/api/v1/auth/google/logout'), { method: 'POST' });
+    } catch {
+      // Ignore
+    }
+    clearGDriveSession();
+    setGdriveUser(null);
+  };
 
   const handlePlaySoundLogo = (e) => {
     e.stopPropagation();
@@ -198,22 +238,61 @@ export default function Navbar({
             </nav>
           )}
 
-          {/* Sovereign Enclave Badges */}
-          <div className="hidden lg:flex items-center space-x-2.5 text-[11px] font-mono">
-            <div 
-              onClick={() => setShowBrandModal(true)}
-              className="flex items-center space-x-1.5 text-cyan-400 bg-cyan-950/50 hover:bg-cyan-950/80 px-2.5 py-1 rounded border border-cyan-800/60 cursor-pointer transition-colors"
-              title="Malaysian Sovereign Enclave Infrastructure"
-            >
-              <ShieldCheck className="w-3.5 h-3.5 text-cyan-400" />
-              <span>srv1302021 : PDPA 2010</span>
-            </div>
-            <div className="flex items-center space-x-1.5 text-emerald-400 bg-emerald-950/60 px-2.5 py-1 rounded border border-emerald-800/60">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-              <span>64-bit Float DSP</span>
-            </div>
-            <div className="text-slate-400 bg-slate-900/80 px-2 py-1 rounded border border-slate-800 text-[10px]">
-              <span>48k/96k/192k</span>
+          {/* Per-User Google Drive Auth & Enclave Badges */}
+          <div className="flex items-center space-x-2.5 text-[11px] font-mono">
+            {gdriveUser ? (
+              <div
+                className="flex items-center space-x-2 bg-emerald-950/60 border border-emerald-700/60 px-2.5 py-1 rounded-lg text-emerald-300"
+                title={`Uploads saved to your Google Drive (${gdriveUser.email})`}
+              >
+                {gdriveUser.picture ? (
+                  <img
+                    src={gdriveUser.picture}
+                    alt={gdriveUser.name || gdriveUser.email}
+                    className="w-5 h-5 rounded-full border border-emerald-500/60"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <HardDrive className="w-3.5 h-3.5 text-emerald-400" />
+                )}
+                <span className="max-w-[140px] truncate text-[11px] text-emerald-200">
+                  {gdriveUser.email}
+                </span>
+                <span className="hidden xl:inline px-1.5 py-0.5 rounded bg-emerald-900/70 text-[9px] text-emerald-300 border border-emerald-700/60">
+                  MY DRIVE
+                </span>
+                <button
+                  onClick={handleGoogleSignOut}
+                  className="text-slate-400 hover:text-rose-400 transition-colors cursor-pointer pl-1"
+                  title="Sign out of Google Drive"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : (
+              <button
+                onClick={handleGoogleSignIn}
+                className="flex items-center space-x-2 bg-white hover:bg-slate-100 text-slate-900 font-sans font-semibold text-xs px-3 py-1.5 rounded-lg shadow-sm transition cursor-pointer"
+                title="Sign in with Google so your uploads are saved to your own Google Drive"
+              >
+                <HardDrive className="w-3.5 h-3.5 text-blue-600" />
+                <span>Sign in with Google</span>
+              </button>
+            )}
+
+            <div className="hidden xl:flex items-center space-x-2">
+              <div 
+                onClick={() => setShowBrandModal(true)}
+                className="flex items-center space-x-1.5 text-cyan-400 bg-cyan-950/50 hover:bg-cyan-950/80 px-2.5 py-1 rounded border border-cyan-800/60 cursor-pointer transition-colors"
+                title="Malaysian Sovereign Enclave Infrastructure"
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-cyan-400" />
+                <span>srv1302021 : PDPA 2010</span>
+              </div>
+              <div className="flex items-center space-x-1.5 text-emerald-400 bg-emerald-950/60 px-2.5 py-1 rounded border border-emerald-800/60">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                <span>64-bit Float DSP</span>
+              </div>
             </div>
           </div>
 
