@@ -397,8 +397,8 @@ class GDriveStorageService:
                 return cls._system_access_token
 
             _load_backend_env()
-            client_id = os.getenv("GDRIVE_CLIENT_ID", "")
-            client_secret = os.getenv("GDRIVE_CLIENT_SECRET", "")
+            client_id = os.getenv("GDRIVE_SYSTEM_CLIENT_ID") or os.getenv("GDRIVE_CLIENT_ID", "")
+            client_secret = os.getenv("GDRIVE_SYSTEM_CLIENT_SECRET") or os.getenv("GDRIVE_CLIENT_SECRET", "")
             refresh_token = os.getenv("GDRIVE_REFRESH_TOKEN", "")
             if not (client_id and client_secret and refresh_token):
                 raise RuntimeError("System Google Drive OAuth credentials are not configured in backend/.env")
