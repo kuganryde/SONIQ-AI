@@ -1,21 +1,24 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, Suspense, lazy } from 'react';
 import Navbar from './components/Navbar';
 import TransportBar from './components/TransportBar';
-import DAWTimeline from './components/DAWTimeline';
-import MixerConsole from './components/MixerConsole';
-import AIAgentsConsole from './components/AIAgentsConsole';
-import DSPRack from './components/DSPRack';
-import SurroundStudio from './components/SurroundStudio';
-import SynthesizerStudio from './components/SynthesizerStudio';
-import MasteringSuite from './components/MasteringSuite';
-import AudioAnalyzer from './components/AudioAnalyzer';
-import RecordingStudio from './components/RecordingStudio';
-import ExportCenter from './components/ExportCenter';
 import QuickFXModal from './components/QuickFXModal';
 import QuickFXBanner from './components/QuickFXBanner';
-import VybeVideoStudio from './components/VybeVideoStudio';
+import SoniqLoader from './components/SoniqLoader';
 import { audioEngine } from './audio/WebAudioEngine';
 import { apiUrl, safeFetchJson, resolveAudioUrl, getApiBase, setApiBaseOverride } from './config/api';
+
+// Code-split heavy studio workspaces & tabs for fast initial page load
+const VybeVideoStudio = lazy(() => import('./components/VybeVideoStudio'));
+const DAWTimeline = lazy(() => import('./components/DAWTimeline'));
+const MixerConsole = lazy(() => import('./components/MixerConsole'));
+const AIAgentsConsole = lazy(() => import('./components/AIAgentsConsole'));
+const DSPRack = lazy(() => import('./components/DSPRack'));
+const SurroundStudio = lazy(() => import('./components/SurroundStudio'));
+const SynthesizerStudio = lazy(() => import('./components/SynthesizerStudio'));
+const MasteringSuite = lazy(() => import('./components/MasteringSuite'));
+const AudioAnalyzer = lazy(() => import('./components/AudioAnalyzer'));
+const RecordingStudio = lazy(() => import('./components/RecordingStudio'));
+const ExportCenter = lazy(() => import('./components/ExportCenter'));
 
 export default function App() {
   const [workspaceMode, setWorkspaceMode] = useState('vybe'); // 'vybe' (Video) or 'soniq' (Audio DAW)
@@ -270,6 +273,9 @@ export default function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[#07090e] text-slate-100">
+      {/* Animated SONIQ Splash Screen on initial boot */}
+      <SoniqLoader variant="splash" />
+
       {/* Top Navbar with Sovereign Studio Switcher */}
       <Navbar
         activeTab={activeTab}
@@ -279,8 +285,16 @@ export default function App() {
         setWorkspaceMode={setWorkspaceMode}
       />
 
-      {/* Main Studio View Area */}
+      {/* Main Studio View Area with Smooth Lazy-Loaded Transitions */}
       <main className="flex-1 flex flex-col overflow-hidden">
+        <Suspense
+          fallback={
+            <SoniqLoader
+              variant="inline"
+              label={workspaceMode === 'vybe' ? 'Loading VYBE Video Studio...' : `Loading SONIQ ${activeTab.replace('_', ' ').toUpperCase()}...`}
+            />
+          }
+        >
         {workspaceMode === 'vybe' ? (
           <VybeVideoStudio onTransferAudioToSoniq={handleTransferVideoAudioToSoniq} />
         ) : (
@@ -389,6 +403,7 @@ export default function App() {
             )}
           </>
         )}
+        </Suspense>
       </main>
 
       {/* Bottom Transport Bar (SONIQ DAW Audio Mode) */}
