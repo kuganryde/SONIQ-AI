@@ -122,11 +122,38 @@ def init_db():
                 filename TEXT NOT NULL,
                 mime_type TEXT DEFAULT 'application/octet-stream',
                 size_bytes INTEGER DEFAULT 0,
+                owner_sub TEXT DEFAULT 'system',
                 created_at TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_gdrive_files_filename ON gdrive_files(filename);
             CREATE INDEX IF NOT EXISTS idx_gdrive_files_category ON gdrive_files(category);
+
+            CREATE TABLE IF NOT EXISTS user_gdrive_sessions (
+                session_token TEXT PRIMARY KEY,
+                google_sub TEXT NOT NULL,
+                email TEXT NOT NULL,
+                name TEXT DEFAULT '',
+                picture TEXT DEFAULT '',
+                access_token TEXT NOT NULL,
+                refresh_token TEXT DEFAULT '',
+                token_expires_at REAL NOT NULL,
+                root_folder_id TEXT DEFAULT '',
+                folder_map TEXT DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_user_gdrive_sub ON user_gdrive_sessions(google_sub);
             """)
+
+            # Safe schema migrations for existing DBs
+            for stmt in [
+                "ALTER TABLE gdrive_files ADD COLUMN owner_sub TEXT DEFAULT 'system'",
+                "ALTER TABLE media_assets ADD COLUMN owner_sub TEXT DEFAULT 'system'",
+            ]:
+                try:
+                    conn.execute(stmt)
+                except sqlite3.OperationalError:
+                    pass
         logger.info("VYBE SQLite database initialized successfully.")
     finally:
         conn.close()
