@@ -347,12 +347,6 @@ export default function VybePlayer({
             +10f
           </button>
         </div>
-            title="Step Forward 1s"
-            className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-cyan-400 transition"
-          >
-            <SkipForward className="w-4 h-4" />
-          </button>
-        </div>
 
         {/* View Toggles */}
         <div className="flex items-center space-x-1.5">
