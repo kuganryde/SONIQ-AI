@@ -629,33 +629,30 @@ async def cleanup_soniq_audio_files(category: str = "all", preserve_uploads: boo
 @app.post("/api/v1/audio/analyze")
 async def analyze_audio(file_path: str = Form(...)):
     """Agent 01: Deep Acoustic & Technical Inspection with Content-Hashed Caching."""
-    if not Path(file_path).exists():
-        raise HTTPException(status_code=404, detail="File not found")
+    with _resolve_audio_path(file_path) as local_p:
+        # Check Acoustic Analysis Cache
+        cached = AudioCacheManager.get_cached_analysis(str(local_p))
+        if cached:
+            return {**cached, "cached": True}
 
-    # Check Acoustic Analysis Cache
-    cached = AudioCacheManager.get_cached_analysis(file_path)
-    if cached:
-        return {**cached, "cached": True}
-
-    async with ResourceGuard.dsp_semaphore:
-        try:
-            result = await analyst_agent.analyze_recording(file_path)
-            AudioCacheManager.store_analysis(file_path, result)
-            return {**result, "cached": False}
-        finally:
-            ResourceGuard.clean_memory()
+        async with ResourceGuard.dsp_semaphore:
+            try:
+                result = await analyst_agent.analyze_recording(str(local_p))
+                AudioCacheManager.store_analysis(str(local_p), result)
+                return {**result, "cached": False}
+            finally:
+                ResourceGuard.clean_memory()
 
 
 @app.post("/api/v1/audio/separate-stems")
 async def separate_stems(file_path: str = Form(...)):
     """Agent 02: Source Separation into Vocals, Drums, Bass, and Other."""
-    if not Path(file_path).exists():
-        raise HTTPException(status_code=404, detail="File not found")
-    async with ResourceGuard.dsp_semaphore:
-        try:
-            return await stem_agent.separate_stems(file_path)
-        finally:
-            ResourceGuard.clean_memory()
+    with _resolve_audio_path(file_path) as local_p:
+        async with ResourceGuard.dsp_semaphore:
+            try:
+                return await stem_agent.separate_stems(str(local_p))
+            finally:
+                ResourceGuard.clean_memory()
 
 
 @app.post("/api/v1/audio/restore")
@@ -666,13 +663,12 @@ async def restore_audio(
     declip: bool = Form(True)
 ):
     """Agent 03: Spectral De-noise, De-hum, and De-clip."""
-    if not Path(file_path).exists():
-        raise HTTPException(status_code=404, detail="File not found")
-    async with ResourceGuard.dsp_semaphore:
-        try:
-            return await restoration_agent.restore_audio(file_path, denoise=denoise, dehum_freq=dehum_freq, declip=declip)
-        finally:
-            ResourceGuard.clean_memory()
+    with _resolve_audio_path(file_path) as local_p:
+        async with ResourceGuard.dsp_semaphore:
+            try:
+                return await restoration_agent.restore_audio(str(local_p), denoise=denoise, dehum_freq=dehum_freq, declip=declip)
+            finally:
+                ResourceGuard.clean_memory()
 
 
 @app.post("/api/v1/audio/mix-proposal")
@@ -684,9 +680,8 @@ async def mix_proposal(tracks: List[Dict[str, Any]]):
 @app.post("/api/v1/audio/arrangement")
 async def analyze_arrangement(file_path: str = Form(...)):
     """Agent 05: Detect BPM, musical key, and song sections."""
-    if not Path(file_path).exists():
-        raise HTTPException(status_code=404, detail="File not found")
-    return await arranger_agent.analyze_arrangement(file_path)
+    with _resolve_audio_path(file_path) as local_p:
+        return await arranger_agent.analyze_arrangement(str(local_p))
 
 
 @app.post("/api/v1/audio/vocal-process")
@@ -696,49 +691,46 @@ async def vocal_process(
     de_ess_db: float = Form(4.0)
 ):
     """Agent 06: Vocal Tuning, De-essing, and Studio Air."""
-    if not Path(file_path).exists():
-        raise HTTPException(status_code=404, detail="File not found")
-    async with ResourceGuard.dsp_semaphore:
-        try:
-            return await vocal_agent.process_vocal(file_path, target_scale=target_scale, de_ess_amount_db=de_ess_db)
-        finally:
-            ResourceGuard.clean_memory()
+    with _resolve_audio_path(file_path) as local_p:
+        async with ResourceGuard.dsp_semaphore:
+            try:
+                return await vocal_agent.process_vocal(str(local_p), target_scale=target_scale, de_ess_amount_db=de_ess_db)
+            finally:
+                ResourceGuard.clean_memory()
 
 
 @app.post("/api/v1/audio/master")
 async def master_audio(req: MasteringProcessRequest):
     """Agent 07: EBU R128 / ITU-R BS.1770 Mastering."""
-    if not Path(req.file_path).exists():
-        raise HTTPException(status_code=404, detail="File not found")
-    async with ResourceGuard.dsp_semaphore:
-        try:
-            return await mastering_agent.execute_mastering(
-                req.file_path,
-                profile_key=req.profile,
-                custom_target_lufs=req.custom_target_lufs,
-                custom_ceiling_dbtp=req.custom_ceiling_dbtp
-            )
-        finally:
-            ResourceGuard.clean_memory()
+    with _resolve_audio_path(req.file_path) as local_p:
+        async with ResourceGuard.dsp_semaphore:
+            try:
+                return await mastering_agent.execute_mastering(
+                    str(local_p),
+                    profile_key=req.profile,
+                    custom_target_lufs=req.custom_target_lufs,
+                    custom_ceiling_dbtp=req.custom_ceiling_dbtp
+                )
+            finally:
+                ResourceGuard.clean_memory()
 
 
 @app.post("/api/v1/audio/surround")
 async def surround_process(req: SurroundProcessRequest):
     """Agent 08: 5.1 / 7.1 / 7.1.4 3D Spatial Panning, LFE Bass Management & Binaural HRTF."""
-    if not Path(req.file_path).exists():
-        raise HTTPException(status_code=404, detail="File not found")
-    async with ResourceGuard.dsp_semaphore:
-        try:
-            return await surround_agent.create_surround_mix(
-                req.file_path,
-                target_layout=req.layout,
-                crossover_hz=req.crossover_hz,
-                x=req.x,
-                y=req.y,
-                z=req.z
-            )
-        finally:
-            ResourceGuard.clean_memory()
+    with _resolve_audio_path(req.file_path) as local_p:
+        async with ResourceGuard.dsp_semaphore:
+            try:
+                return await surround_agent.create_surround_mix(
+                    str(local_p),
+                    target_layout=req.layout,
+                    crossover_hz=req.crossover_hz,
+                    x=req.x,
+                    y=req.y,
+                    z=req.z
+                )
+            finally:
+                ResourceGuard.clean_memory()
 
 
 @app.post("/api/v1/audio/cinema-process")
@@ -1034,88 +1026,98 @@ async def cinema_decode(req: CinemaDecodeRequest):
 @app.post("/api/v1/audio/qc-audit")
 async def qc_audit(file_path: str = Form(...)):
     """Agent 09: Pre-Delivery Technical Verification."""
-    if not Path(file_path).exists():
-        raise HTTPException(status_code=404, detail="File not found")
-    return await qc_agent.audit_audio_file(file_path)
+    with _resolve_audio_path(file_path) as local_p:
+        return await qc_agent.audit_audio_file(str(local_p))
 
 
 @app.post("/api/v1/audio/orchestrate")
 async def orchestrate_production(req: OrchestrateRequest):
     """Agent 10: Multi-Agent Conversational Autonomous Production."""
-    if not Path(req.file_path).exists():
-        raise HTTPException(status_code=404, detail="File not found")
-    async with ResourceGuard.dsp_semaphore:
-        try:
-            return await prod_manager.execute_autonomous_pipeline(req.prompt, req.file_path)
-        finally:
-            ResourceGuard.clean_memory()
+    with _resolve_audio_path(req.file_path) as local_p:
+        async with ResourceGuard.dsp_semaphore:
+            try:
+                return await prod_manager.execute_autonomous_pipeline(req.prompt, str(local_p))
+            finally:
+                ResourceGuard.clean_memory()
 
 
 @app.post("/api/v1/dsp/process")
 async def process_dsp_rack(req: DSPProcessRequest):
     """Direct Studio DSP Rack Processor with Concurrency Semaphore & Memory Guard."""
-    if not Path(req.file_path).exists():
-        raise HTTPException(status_code=404, detail="File not found")
+    with _resolve_audio_path(req.file_path) as local_p:
+        async with ResourceGuard.dsp_semaphore:
+            try:
+                audio, sr = AudioIO.load_audio(local_p)
+                processed = np.copy(audio)
 
-    async with ResourceGuard.dsp_semaphore:
-        try:
-            audio, sr = AudioIO.load_audio(req.file_path)
-            processed = np.copy(audio)
+                for op in req.operations:
+                    kind = op.get("type", "").lower()
+                    if kind == "eq":
+                        processed = DSPOps.apply_parametric_eq(processed, sr, op.get("bands", []))
+                    elif kind == "compressor":
+                        processed = DSPOps.apply_compressor(
+                            processed, sr,
+                            threshold_db=op.get("threshold_db", -20.0),
+                            ratio=op.get("ratio", 4.0),
+                            attack_ms=op.get("attack_ms", 15.0),
+                            release_ms=op.get("release_ms", 100.0),
+                            makeup_gain_db=op.get("makeup_gain_db", 0.0)
+                        )
+                    elif kind == "limiter":
+                        processed = DSPOps.apply_brickwall_limiter(
+                            processed, sr,
+                            ceiling_dbtp=op.get("ceiling_dbtp", -0.1),
+                            lookahead_ms=op.get("lookahead_ms", 5.0)
+                        )
+                    elif kind == "reverb":
+                        processed = DSPOps.apply_algorithmic_reverb(
+                            processed, sr,
+                            room_size=op.get("room_size", 0.7),
+                            damping=op.get("damping", 0.3),
+                            wet_level=op.get("wet_level", 0.25)
+                        )
+                    elif kind == "delay":
+                        processed = DSPOps.apply_stereo_delay(
+                            processed, sr,
+                            time_left_ms=op.get("time_left_ms", 250.0),
+                            time_right_ms=op.get("time_right_ms", 375.0),
+                            feedback=op.get("feedback", 0.35),
+                            wet_level=op.get("wet_level", 0.3)
+                        )
+                    elif kind == "saturation":
+                        processed = DSPOps.apply_harmonic_saturation(
+                            processed,
+                            drive_db=op.get("drive_db", 6.0),
+                            mode=op.get("mode", "tape")
+                        )
+                    elif kind == "widener":
+                        processed = DSPOps.apply_stereo_widener(processed, width_pct=op.get("width_pct", 120.0))
 
-            for op in req.operations:
-                kind = op.get("type", "").lower()
-                if kind == "eq":
-                    processed = DSPOps.apply_parametric_eq(processed, sr, op.get("bands", []))
-                elif kind == "compressor":
-                    processed = DSPOps.apply_compressor(
-                        processed, sr,
-                        threshold_db=op.get("threshold_db", -20.0),
-                        ratio=op.get("ratio", 4.0),
-                        attack_ms=op.get("attack_ms", 15.0),
-                        release_ms=op.get("release_ms", 100.0),
-                        makeup_gain_db=op.get("makeup_gain_db", 0.0)
-                    )
-                elif kind == "limiter":
-                    processed = DSPOps.apply_brickwall_limiter(
-                        processed, sr,
-                        ceiling_dbtp=op.get("ceiling_dbtp", -0.1),
-                        lookahead_ms=op.get("lookahead_ms", 5.0)
-                    )
-                elif kind == "reverb":
-                    processed = DSPOps.apply_algorithmic_reverb(
-                        processed, sr,
-                        room_size=op.get("room_size", 0.7),
-                        damping=op.get("damping", 0.3),
-                        wet_level=op.get("wet_level", 0.25)
-                    )
-                elif kind == "delay":
-                    processed = DSPOps.apply_stereo_delay(
-                        processed, sr,
-                        time_left_ms=op.get("time_left_ms", 250.0),
-                        time_right_ms=op.get("time_right_ms", 375.0),
-                        feedback=op.get("feedback", 0.35),
-                        wet_level=op.get("wet_level", 0.3)
-                    )
-                elif kind == "saturation":
-                    processed = DSPOps.apply_harmonic_saturation(
-                        processed,
-                        drive_db=op.get("drive_db", 6.0),
-                        mode=op.get("mode", "tape")
-                    )
-                elif kind == "widener":
-                    processed = DSPOps.apply_stereo_widener(processed, width_pct=op.get("width_pct", 120.0))
+                out_name = f"{local_p.stem}_dsp_rack.wav"
+                if GDriveStorageService.is_enabled():
+                    with tempfile.TemporaryDirectory(prefix="soniq_dsp_") as tmpdir:
+                        tmp_out = Path(tmpdir) / out_name
+                        AudioIO.write_audio(processed, tmp_out, sample_rate=sr, bit_depth="24", format_type="WAV")
+                        up = GDriveStorageService.upload_file(tmp_out, category="processed", filename=out_name, delete_local=True)
+                    return {
+                        "status": "COMPLETED",
+                        "processed_file": up["uri"],
+                        "storage_backend": "google_drive",
+                        "download_url": f"/api/v1/audio/download/{out_name}",
+                        "metrics": AudioAnalyzer.full_audio_analysis(processed, sr)
+                    }
 
-            out_file = settings.PROCESSED_DIR / f"{Path(req.file_path).stem}_dsp_rack.wav"
-            AudioIO.write_audio(processed, out_file, sample_rate=sr, bit_depth="24", format_type="WAV")
+                out_file = settings.PROCESSED_DIR / out_name
+                AudioIO.write_audio(processed, out_file, sample_rate=sr, bit_depth="24", format_type="WAV")
 
-            return {
-                "status": "COMPLETED",
-                "processed_file": str(out_file),
-                "download_url": f"/api/v1/audio/download/{out_file.name}",
-                "metrics": AudioAnalyzer.full_audio_analysis(processed, sr)
-            }
-        finally:
-            ResourceGuard.clean_memory()
+                return {
+                    "status": "COMPLETED",
+                    "processed_file": str(out_file),
+                    "download_url": f"/api/v1/audio/download/{out_file.name}",
+                    "metrics": AudioAnalyzer.full_audio_analysis(processed, sr)
+                }
+            finally:
+                ResourceGuard.clean_memory()
 
 
 @app.get("/api/v1/system/resources")
@@ -1216,31 +1218,19 @@ async def generate_synth(req: SynthGenerateRequest):
 @app.post("/api/v1/export/render")
 async def render_export(req: ExportRenderRequest):
     """Full Mix & Stem Lossless Rendering with QC Certificate."""
-    p = Path(req.file_path)
-    if not p.is_absolute():
-        p = settings.STORAGE_DIR / p
-    if not p.exists():
-        # Search storage subdirectories
-        for sub in [settings.UPLOADS_DIR, settings.PROCESSED_DIR, settings.EXPORTS_DIR, settings.STEMS_DIR]:
-            candidate = sub / Path(req.file_path).name
-            if candidate.exists():
-                p = candidate
-                break
-    if not p.exists():
-        raise HTTPException(status_code=404, detail=f"File not found: {req.file_path}")
-
-    audio, sr = AudioIO.load_audio(p)
-    cert = ExportEngine.render_and_export(
-        audio=audio,
-        sample_rate=sr,
-        project_name=req.project_name,
-        export_name=req.export_name,
-        output_format=req.output_format,
-        bit_depth=req.bit_depth,
-        target_sample_rate=req.sample_rate,
-        channels_layout=req.channels_layout
-    )
-    return cert
+    with _resolve_audio_path(req.file_path) as p:
+        audio, sr = AudioIO.load_audio(p)
+        cert = ExportEngine.render_and_export(
+            audio=audio,
+            sample_rate=sr,
+            project_name=req.project_name,
+            export_name=req.export_name,
+            output_format=req.output_format,
+            bit_depth=req.bit_depth,
+            target_sample_rate=req.sample_rate,
+            channels_layout=req.channels_layout
+        )
+        return cert
 
 
 @app.head("/api/v1/projects/demo")
