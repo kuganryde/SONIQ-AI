@@ -25,6 +25,62 @@ class MLTTransitionService:
 
     TRANSITIONS = [
         {
+            "id": "ae_whip_left",
+            "name": "AE Whip Pan Left",
+            "category": "AE Lite",
+            "ffmpeg_xfade": "smoothleft",
+            "mlt_service": "composite",
+            "desc": "After Effects Lite high-speed directional blur whip pan left."
+        },
+        {
+            "id": "ae_whip_right",
+            "name": "AE Whip Pan Right",
+            "category": "AE Lite",
+            "ffmpeg_xfade": "smoothright",
+            "mlt_service": "composite",
+            "desc": "After Effects Lite high-speed directional blur whip pan right."
+        },
+        {
+            "id": "ae_zoom_punch",
+            "name": "AE Warp Zoom Punch",
+            "category": "AE Lite",
+            "ffmpeg_xfade": "zoomin",
+            "mlt_service": "affine",
+            "desc": "After Effects Lite exponential zoom warp punch with optical flash."
+        },
+        {
+            "id": "ae_spin_blur",
+            "name": "AE Smooth Spin Blur",
+            "category": "AE Lite",
+            "ffmpeg_xfade": "radial",
+            "mlt_service": "affine",
+            "desc": "After Effects Lite rotational whip spin with motion blur."
+        },
+        {
+            "id": "ae_flash_glow",
+            "name": "AE Exposure Flash",
+            "category": "AE Lite",
+            "ffmpeg_xfade": "fadewhite",
+            "mlt_service": "mix",
+            "desc": "After Effects Lite additive cinema white-out exposure bloom."
+        },
+        {
+            "id": "ae_glitch_rgb",
+            "name": "AE RGB Glitch Cut",
+            "category": "AE Lite",
+            "ffmpeg_xfade": "pixelize",
+            "mlt_service": "frei0r.xfade0r",
+            "desc": "After Effects Lite chromatic RGB split & digital glitch transition."
+        },
+        {
+            "id": "ae_film_burn",
+            "name": "AE Film Burn Leak",
+            "category": "AE Lite",
+            "ffmpeg_xfade": "fadefast",
+            "mlt_service": "mix",
+            "desc": "After Effects Lite warm 35mm analog light-leak burn wipe."
+        },
+        {
             "id": "dissolve",
             "name": "Crossfade Dissolve",
             "category": "Dissolve",
